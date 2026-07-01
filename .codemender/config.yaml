@@ -1,0 +1,23 @@
+# CodeMender configuration file
+
+# Version Control System configuration
+vcs:
+  type: git
+  default_branch: main
+
+# Build and verification settings
+build:
+  # Command used by CodeMender to execute unit tests and verify code behavior/regressions
+  test_command: "python3 -m unittest test_app.py"
+  # Target language of the project
+  language: python
+
+# Project path configuration
+project_paths:
+  # The root directory of the project
+  root: "/home/admin_/dummy-app-cm"
+  # Paths to exclude from analysis (e.g., tests, virtual environments)
+  exclude:
+    - "test_app.py"
+    - ".git"
+    - ".github"

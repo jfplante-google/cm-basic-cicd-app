@@ -1,0 +1,64 @@
+name: CodeMender CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v3
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+
+    - name: Run Python unit tests
+      run: |
+        python3 -m unittest test_app.py
+
+  codemender-security:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v3
+
+    - name: Simulate CodeMender Scan (cm find)
+      run: |
+        echo "================================================================"
+        echo "Simulating CodeMender Scan (cm find)"
+        echo "CodeMender is designed to run in an isolated environment"
+        echo "such as a VM or a self-hosted runner to prevent untrusted code execution."
+        echo "================================================================"
+        # Simulate finding the vulnerability
+        echo "Scanning codebase for security vulnerabilities..."
+        echo "Found potential Command Injection vulnerability in app.py:"
+        echo "  Line 19: cmd = f\"ping -c 1 {host}\""
+        echo "  Line 22: subprocess.run(cmd, shell=True, ...)"
+        echo "No patches being applied in find-only mode."
+
+    - name: Simulate CodeMender Auto-Fix (cm fix)
+      run: |
+        echo "================================================================"
+        echo "Simulating CodeMender Auto-Fix (cm fix)"
+        echo "In a real CI/CD environment, CodeMender can auto-generate a fix"
+        echo "and commit/PR it back to the repository."
+        echo "================================================================"
+        echo "Generating patch to mitigate Command Injection..."
+        echo "Draft patch proposed:"
+        echo "==================== DIFF ===================="
+        echo "@@ -19,4 +19,4 @@"
+        echo "-    cmd = f\"ping -c 1 {host}\""
+        echo "-    result = subprocess.run(cmd, shell=True, ...)"
+        echo "+    import shlex"
+        echo "+    cmd = [\"ping\", \"-c\", \"1\", host]"
+        echo "+    result = subprocess.run(cmd, shell=False, ...)"
+        echo "=============================================="
