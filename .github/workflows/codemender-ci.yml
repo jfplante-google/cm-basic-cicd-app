@@ -1,15 +1,15 @@
-name: CodeMender CI/CD Pipeline
+name: Secure CodeMender Enterprise Pipeline
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
 
 jobs:
   build-and-test:
+    name: Local Quality Gate
     runs-on: ubuntu-latest
-
     steps:
     - name: Checkout Code
       uses: actions/checkout@v3
@@ -19,46 +19,132 @@ jobs:
       with:
         python-version: '3.10'
 
-    - name: Run Python unit tests
+    - name: Run Unit Tests
       run: |
         python3 -m unittest test_app.py
 
-  codemender-security:
-    runs-on: ubuntu-latest
+  codemender-sandbox:
+    name: Secure Sandbox Remediation
     needs: build-and-test
+    runs-on: ubuntu-latest
+    
+    # These environment variables link to the secure GCP infrastructure
+    env:
+      GCP_PROJECT_ID: "codemender-sandbox-9d49"
+      GCP_ZONE: "us-central1-a"
+      VM_NAME: "codemender-cli-host"
+      WORKSPACE_DIR: "dummy-app-cm"
 
     steps:
     - name: Checkout Code
       uses: actions/checkout@v3
+      with:
+        fetch-depth: 0 # Fetch all history for VCS integration
 
-    - name: Simulate CodeMender Scan (cm find)
-      run: |
-        echo "================================================================"
-        echo "Simulating CodeMender Scan (cm find)"
-        echo "CodeMender is designed to run in an isolated environment"
-        echo "such as a VM or a self-hosted runner to prevent untrusted code execution."
-        echo "================================================================"
-        # Simulate finding the vulnerability
-        echo "Scanning codebase for security vulnerabilities..."
-        echo "Found potential Command Injection vulnerability in app.py:"
-        echo "  Line 19: cmd = f\"ping -c 1 {host}\""
-        echo "  Line 22: subprocess.run(cmd, shell=True, ...)"
-        echo "No patches being applied in find-only mode."
+    # Step 1: Authenticate with Google Cloud using a Service Account Key
+    # (The key is securely stored in GitHub Secrets as GCP_SA_KEY)
+    - name: Authenticate to Google Cloud
+      id: auth
+      uses: google-github-actions/auth@v1
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
 
-    - name: Simulate CodeMender Auto-Fix (cm fix)
+    # Step 2: Install and configure Google Cloud SDK
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@v1
+
+    # Step 3: Archive and Deploy the latest code to the Egress-Blocked VM over IAP Tunnel
+    - name: Transfer Codebase to Sandbox VM
       run: |
-        echo "================================================================"
-        echo "Simulating CodeMender Auto-Fix (cm fix)"
-        echo "In a real CI/CD environment, CodeMender can auto-generate a fix"
-        echo "and commit/PR it back to the repository."
-        echo "================================================================"
-        echo "Generating patch to mitigate Command Injection..."
-        echo "Draft patch proposed:"
-        echo "==================== DIFF ===================="
-        echo "@@ -19,4 +19,4 @@"
-        echo "-    cmd = f\"ping -c 1 {host}\""
-        echo "-    result = subprocess.run(cmd, shell=True, ...)"
-        echo "+    import shlex"
-        echo "+    cmd = [\"ping\", \"-c\", \"1\", host]"
-        echo "+    result = subprocess.run(cmd, shell=False, ...)"
-        echo "=============================================="
+        # Create a clean archive of the current Git workspace
+        git archive --format=tar.gz -o workspace.tar.gz HEAD
+        
+        # Ensure the target directory exists on the VM host
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="mkdir -p ~/${{ env.WORKSPACE_DIR }}"
+          
+        # Copy the archive securely over the IAP tunnel
+        gcloud compute scp workspace.tar.gz ${{ env.VM_NAME }}:~/workspace.tar.gz \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap
+          
+        # Extract the archive inside the VM workspace directory
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="tar -xzf ~/workspace.tar.gz -C ~/${{ env.WORKSPACE_DIR }} && rm ~/workspace.tar.gz"
+
+    # Step 4: Execute CodeMender Scan (cm find) inside the isolated VM sandbox
+    - name: Run CodeMender Scan
+      run: |
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="cm find ~/${{ env.WORKSPACE_DIR }}"
+
+    # Step 5: Execute CodeMender Repair (cm fix) to automatically resolve vulnerabilities
+    - name: Run CodeMender Auto-Remediation
+      run: |
+        # Get the highest priority critical finding and run the fix
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="
+            FINDING_ID=\$(cm report --json | grep -o '\"id\": \"[^\"]*\"' | head -n 1 | cut -d'\"' -f4)
+            if [ ! -z \"\$FINDING_ID\" ]; then
+              echo \"Found vulnerability finding: \$FINDING_ID. Launching automated fix...\"
+              cm fix \$FINDING_ID --auto-apply
+            else
+              echo \"No vulnerabilities discovered. Codebase is clean!\"
+            fi
+          "
+
+    # Step 6: Pull patched code back from the Sandbox VM if any fixes were committed
+    - name: Pull Patched Changes back to Runner
+      run: |
+        # Compress the remediated codebase on the VM
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="tar -czf ~/patched_workspace.tar.gz -C ~/${{ env.WORKSPACE_DIR }} ."
+          
+        # Copy the patched archive back over the IAP tunnel
+        gcloud compute scp ${{ env.VM_NAME }}:~/patched_workspace.tar.gz patched_workspace.tar.gz \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap
+          
+        # Clean up the archive on the VM
+        gcloud compute ssh ${{ env.VM_NAME }} \
+          --zone=${{ env.GCP_ZONE }} \
+          --project=${{ env.GCP_PROJECT_ID }} \
+          --tunnel-through-iap \
+          --command="rm ~/patched_workspace.tar.gz"
+          
+        # Unpack the patched code, overwriting the runner's workspace
+        tar -xzf patched_workspace.tar.gz -C .
+        rm patched_workspace.tar.gz
+
+    # Step 7: Push the secure, auto-generated patches back to GitHub
+    - name: Commit and Push Automated Patches
+      run: |
+        git config --global user.email "codemender-bot@google.com"
+        git config --global user.name "CodeMender Security Bot"
+        
+        # Check if there are changes (remediated patches) to push
+        if [ -n "$(git status --porcelain)" ]; then
+          echo "Vulnerabilities successfully resolved. Committing and pushing patches..."
+          git add .
+          git commit -m "chore(security): apply automated CodeMender sandbox patches"
+          git push origin main
+        else
+          echo "No code modifications needed. Pipeline completed successfully!"
+        fi
